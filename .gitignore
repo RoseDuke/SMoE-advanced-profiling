@@ -1,0 +1,14 @@
+runs/*
+qsub.log
+*.nsys-rep
+*.sqlite
+__pycache__/
+*.pyc
+*.pyo
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz

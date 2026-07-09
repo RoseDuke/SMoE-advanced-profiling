@@ -1,0 +1,650 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=0.85in]{geometry}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{listings}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue,
+  citecolor=blue
+}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  columns=fullflexible,
+  frame=single,
+  xleftmargin=0.5em,
+  xrightmargin=0.5em
+}
+
+\title{SMoE Profiling Pipeline for SmartNIC-Assisted MoE Dispatch}
+\author{SMoE Project Notes}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This document describes the end-to-end profiling flow used by the SMoE project.
+The goal of the profiling pipeline is to convert a GPU MoE inference run into
+structured timing and routing data that can drive a SmartNIC dispatch simulator
+and an FPGA/HLS prototype. The flow starts from a vLLM Mixtral decode run,
+captures CUDA/NVTX timing with Nsight Systems, records token-to-expert routing
+with a custom routed-expert driver, exports analyzable CSV artifacts, constructs
+SmartNIC replay traces, and finally evaluates synchronous MoE and SmartNIC
+dispatch policies.
+\end{abstract}
+
+\section{Purpose}
+
+The profiling pipeline is not only a latency benchmark. Its purpose is to expose
+the runtime structure that a SmartNIC optimization can target:
+
+\begin{itemize}[leftmargin=*]
+  \item MoE phase timing for dispatch, expert compute, and combine/finalize.
+  \item Rank-level skew caused by routed expert imbalance.
+  \item Token-to-expert and token-to-destination routing flow.
+  \item Candidate wait windows and non-MoE windows for batch overlap.
+  \item A replayable SmartNIC trace for scheduling-level simulation.
+\end{itemize}
+
+The final output is a bridge from GPU profiling to a SmartNIC design study:
+
+\begin{lstlisting}
+vLLM Mixtral run
+  -> Nsight CUDA/NVTX timing
+  -> routed expert assignments
+  -> phase/routing analysis CSVs
+  -> SmartNIC data graph / trace
+  -> synchronous baseline and SmartNIC simulator
+  -> FPGA/HLS simulated-dataflow validation
+\end{lstlisting}
+
+\section{Profiling Run Configuration}
+
+The advanced profiling path is located at:
+
+\begin{lstlisting}
+SMoE-advanced-profiling/
+\end{lstlisting}
+
+The cluster submission script is:
+
+\begin{lstlisting}
+SMoE-advanced-profiling/qsub_advanced_moe.sh
+\end{lstlisting}
+
+It requests a four-GPU node aligned with the interactive GPU allocation used
+during development:
+
+\begin{lstlisting}
+qsub SMoE-advanced-profiling/qsub_advanced_moe.sh
+
+# Resource shape
+gpus=4
+gpu_c=8.0
+omp=32
+h_rt=01:00:00
+\end{lstlisting}
+
+The main workload configuration is:
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Field & Value \\
+\midrule
+Model & Mixtral-8x7B-Instruct-v0.1 \\
+Runtime & vLLM V1 engine \\
+Tensor parallel size & 2 \\
+Data parallel size & 2 \\
+World size & 4 ranks \\
+Expert parallelism & Enabled \\
+Batch size & 64 \\
+Input length & 128 \\
+Output length & 16 \\
+All-to-all backend & allgather\_reducescatter \\
+Expert placement & linear \\
+Default driver & routed \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The profiling script is:
+
+\begin{lstlisting}
+SMoE-advanced-profiling/scripts/profile_advanced_moe.sh
+\end{lstlisting}
+
+It sets the CUDA and distributed runtime environment, launches the vLLM
+workload through \texttt{torchrun}, records an Nsight Systems report, exports it
+to SQLite, and runs the post-processing analyzers.
+
+\section{MoE NVTX Annotation}
+
+The profiling flow depends on local vLLM MoE annotations. The script enables:
+
+\begin{lstlisting}
+VLLM_MIXTRAL_MOE_NVTX=1
+VLLM_MIXTRAL_MOE_NVTX_COUNTS=1
+VLLM_MIXTRAL_MOE_NVTX_PHASES=1
+\end{lstlisting}
+
+It disables duplicate parent wrappers:
+
+\begin{lstlisting}
+VLLM_MIXTRAL_MOE_NVTX_WRAPPER=0
+VLLM_MIXTRAL_MOE_NVTX_FUSED_LAYER=0
+\end{lstlisting}
+
+The intended NVTX hierarchy is:
+
+\begin{lstlisting}
+vllm_mixtral_moe parent range
+  prepare_dispatch
+  expert_compute
+  finalize_combine
+\end{lstlisting}
+
+The phase meanings are:
+
+\begin{description}[leftmargin=*]
+  \item[prepare\_dispatch] Local routing, token packing, and dispatch
+  communication.
+  \item[expert\_compute] Local routed expert execution, dominated by fused MoE
+  GPU kernels.
+  \item[finalize\_combine] Output combination and combine communication.
+\end{description}
+
+These ranges let the analyzer separate routing/communication, expert
+computation, and output combine behavior.
+
+\section{Nsight Systems Capture}
+
+The profiling run wraps the vLLM execution with \texttt{nsys profile}:
+
+\begin{lstlisting}
+nsys profile \
+  --force-overwrite=true \
+  --trace=cuda,nvtx,osrt,cublas \
+  --sample=none \
+  --cpuctxsw=none \
+  --trace-fork-before-exec=true \
+  --cuda-graph-trace=node \
+  --output=<run>/raw/<run_name> \
+  torchrun --standalone --nproc-per-node=4 ...
+\end{lstlisting}
+
+The report is then exported to SQLite:
+
+\begin{lstlisting}
+nsys export \
+  --force-overwrite=true \
+  --type=sqlite \
+  --output=<run>/raw/<run_name>.sqlite \
+  <run>/raw/<run_name>.nsys-rep
+\end{lstlisting}
+
+The raw output directory contains:
+
+\begin{lstlisting}
+raw/
+  <run_name>.nsys-rep
+  <run_name>.sqlite
+\end{lstlisting}
+
+The SQLite file is the main input to the NVTX and CUDA-kernel analyzers.
+
+\section{Routed Expert Driver}
+
+The advanced profiling path uses a custom driver by default:
+
+\begin{lstlisting}
+SMoE-advanced-profiling/scripts/profile_moe_routed_experts.py
+\end{lstlisting}
+
+This driver mirrors \texttt{vllm bench latency}, but forces:
+
+\begin{lstlisting}
+--enable-return-routed-experts
+\end{lstlisting}
+
+As a result, each request output can carry a \texttt{routed\_experts} array with
+shape:
+
+\begin{lstlisting}
+[seq_len, num_layers, top_k]
+\end{lstlisting}
+
+For Mixtral, \texttt{top\_k = 2}. Therefore, for each token and MoE layer, the
+profiler can recover:
+
+\begin{itemize}[leftmargin=*]
+  \item request id and completion id;
+  \item token position and prompt/decode phase;
+  \item layer id;
+  \item top-k slot;
+  \item expert id;
+  \item destination rank inferred from expert placement.
+\end{itemize}
+
+For linear expert placement, destination rank is computed by grouping experts
+contiguously across ranks:
+
+\begin{lstlisting}
+experts_per_rank = ceil(num_experts / num_ranks)
+dst_rank = min(expert_id / experts_per_rank, num_ranks - 1)
+\end{lstlisting}
+
+\section{Routed Expert Artifacts}
+
+Each rank writes routed-expert outputs under:
+
+\begin{lstlisting}
+<run>/routed/
+\end{lstlisting}
+
+The important per-rank files are:
+
+\begin{longtable}{p{0.38\linewidth}p{0.52\linewidth}}
+\toprule
+Artifact & Meaning \\
+\midrule
+\endhead
+\texttt{routed\_experts\_tokens\_rankR.csv.gz} &
+One row per token/layer/top-k routed assignment. \\
+\texttt{routed\_experts\_flows\_rankR.csv} &
+Aggregated flow counts by iteration, layer, source rank, destination rank,
+expert id, and token phase. \\
+\texttt{routed\_experts\_requests\_rankR.csv} &
+Per-request metadata, including prompt length, output length, and routed array
+shape. \\
+\texttt{routed\_experts\_raw\_rankR.npz} &
+Raw routed-expert arrays and token ids for custom replay. \\
+\texttt{routed\_experts\_summary\_rankR.json} &
+Coverage and row-count summary for the rank. \\
+\bottomrule
+\end{longtable}
+
+The flow files contain logical SmartNIC traffic:
+
+\begin{lstlisting}
+iteration
+layer_id
+src_rank
+dst_rank
+expert_id
+token_phase
+token_count
+payload_bytes
+\end{lstlisting}
+
+The payload estimate is:
+
+\begin{lstlisting}
+payload_bytes = token_count * hidden_size * dtype_bytes
+\end{lstlisting}
+
+Current defaults are:
+
+\begin{lstlisting}
+hidden_size = 4096
+dtype_bytes = 2
+\end{lstlisting}
+
+\section{Combining Routed Profiles}
+
+The per-rank routed artifacts are combined by:
+
+\begin{lstlisting}
+SMoE-advanced-profiling/scripts/combine_routed_expert_profiles.py
+\end{lstlisting}
+
+It writes analysis-level routed artifacts:
+
+\begin{lstlisting}
+analysis/
+  routed_expert_flows.csv
+  routed_request_summary.csv
+  routed_rank_summary.csv
+  routed_profile_manifest.json
+  routed_capture_coverage.md
+\end{lstlisting}
+
+This stage answers:
+
+\begin{itemize}[leftmargin=*]
+  \item how many tokens each source rank sends to each destination rank;
+  \item which experts are hot;
+  \item how traffic is distributed across ranks and layers;
+  \item whether routed-expert capture was complete.
+\end{itemize}
+
+\section{Advanced MoE Profile Analysis}
+
+The main analyzer is:
+
+\begin{lstlisting}
+SMoE-advanced-profiling/scripts/analyze_advanced_moe_profile.py
+\end{lstlisting}
+
+It consumes:
+
+\begin{lstlisting}
+raw/<run_name>.sqlite
+analysis/routed_profile_manifest.json
+\end{lstlisting}
+
+and produces:
+
+\begin{longtable}{p{0.38\linewidth}p{0.52\linewidth}}
+\toprule
+Artifact & Meaning \\
+\midrule
+\endhead
+\texttt{nvtx\_moe\_parent\_ranges.csv} &
+Absolute parent MoE ranges with decode call, layer id, rank, token count, and
+duration. \\
+\texttt{nvtx\_moe\_phase\_ranges.csv} &
+Absolute and parent-relative ranges for prepare, expert, and combine phases. \\
+\texttt{router\_expert\_counts.csv} &
+Router expert-count rows when NVTX count annotations are available. \\
+\texttt{advanced\_expert\_flows.csv} &
+Chunk-level SmartNIC replay input derived from true or annotated router counts. \\
+\texttt{phase\_barrier\_waits.csv} &
+Inferred phase skew and wait rows from absolute phase timing. \\
+\texttt{moe\_parent\_skew.csv} &
+Compatibility output for parent-level skew analysis. \\
+\texttt{moe\_phase\_kernel\_skew.csv} &
+Per-phase rank-level CUDA kernel skew analysis. \\
+\texttt{annotation\_coverage.md} &
+Human-readable report of captured and missing annotations. \\
+\texttt{manifest.json} &
+Machine-readable analysis summary. \\
+\bottomrule
+\end{longtable}
+
+\section{Rank-Level Skew Metric}
+
+For each decode call $d$, layer $\ell$, phase $p$, and rank $r$, the analyzer
+computes total GPU kernel time:
+
+\[
+T_r(d,\ell,p) = \sum_{k \in K(r,d,\ell,p)} \mathrm{duration}(k)
+\]
+
+where $K(r,d,\ell,p)$ is the set of CUDA kernels correlated with that rank,
+decode call, layer, and phase.
+
+The rank-level skew is:
+
+\[
+\mathrm{skew}(d,\ell,p) =
+\max_r T_r(d,\ell,p) - \min_r T_r(d,\ell,p)
+\]
+
+The per-rank wait proxy is:
+
+\[
+\mathrm{wait}_r(d,\ell,p) =
+\max_{r'} T_{r'}(d,\ell,p) - T_r(d,\ell,p)
+\]
+
+This is not a direct hardware idle counter. It is a straggler-relative
+opportunity metric: if the slowest rank determines phase completion, then a
+faster rank may be exposed to this much synchronization pressure.
+
+The main profiling observations used in the paper are:
+
+\begin{center}
+\begin{tabular}{lrrr}
+\toprule
+Phase & Avg skew & P90 skew & Max skew \\
+\midrule
+prepare\_dispatch & 0.068 ms & 0.071 ms & 1.105 ms \\
+expert\_compute & 1.297 ms & 2.268 ms & 3.631 ms \\
+finalize\_combine & 1.151 ms & 1.844 ms & 2.783 ms \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{SmartNIC Input Construction}
+
+The early portable data-graph constructor is:
+
+\begin{lstlisting}
+smartnic_input_constructor/
+\end{lstlisting}
+
+The one-command build is:
+
+\begin{lstlisting}
+bash smartnic_input_constructor/run_current_bs64.sh
+\end{lstlisting}
+
+It consumes the phase-skew CSV from the earlier Nsight/NVTX pipeline:
+
+\begin{lstlisting}
+mixtral_inference/vllm_ep_nsys/
+  moe_phase_skew_a2a_bs64_out16_tokens64_newnode.csv
+\end{lstlisting}
+
+and writes:
+
+\begin{lstlisting}
+smartnic_input_constructor/gpu_runs/run001_mixtral_decode_bs64_out16/
+  parsed/
+  data_graph/
+  metadata/
+  figures/
+  logs/
+\end{lstlisting}
+
+The portable SmartNIC-facing bundle is:
+
+\begin{lstlisting}
+data_graph/
+  manifest.yaml
+  expert_flows.csv
+  rank_timeline.csv
+  calibration.json
+  nodes.csv
+  edges.csv
+  layer_summary.csv
+\end{lstlisting}
+
+The early constructor did not have true token-level routed expert data. It
+therefore estimated expert flows from measured expert-compute time. The
+advanced routed profiling path improves on this by using vLLM-returned
+\texttt{routed\_experts} arrays.
+
+\section{Conversion to Simulator Trace}
+
+The SmartNIC simulator consumes a CSV with this schema:
+
+\begin{lstlisting}
+arrival_cycle,token_id,batch_id,layer_id,src_rank,dst_rank,expert_id,payload_bytes
+\end{lstlisting}
+
+The converter is:
+
+\begin{lstlisting}
+SMoE-Prototype/scripts/convert_moe_flows_to_trace.py
+\end{lstlisting}
+
+The default MoE data-graph replay script is:
+
+\begin{lstlisting}
+SMoE-Prototype/scripts/run_moe_data_graph_prototype.sh
+\end{lstlisting}
+
+The conversion maps profiler time to simulator time:
+
+\begin{lstlisting}
+arrival_cycle = round(ready_time_us * 1000)
+\end{lstlisting}
+
+This step turns GPU profiling data into a deterministic event stream for
+SmartNIC scheduling.
+
+\section{Simulator Evaluation}
+
+The simulator runs the same trace under multiple configurations:
+
+\begin{lstlisting}
+synchronous_baseline
+async_only
+async_aggregation
+async_expert_counter
+full_smartnic
+\end{lstlisting}
+
+The key baseline behavior is:
+
+\begin{lstlisting}
+enable_async_sending=false
+\end{lstlisting}
+
+which delays token enqueue until all tokens in the same batch/layer group are
+ready. This approximates a synchronous MoE dispatch barrier.
+
+SmartNIC configurations enable combinations of:
+
+\begin{itemize}[leftmargin=*]
+  \item asynchronous SmartNIC-visible token admission;
+  \item destination-aware packet aggregation;
+  \item expert-aware admission counters;
+  \item blocked-token reorder;
+  \item destination credit control.
+\end{itemize}
+
+The simulator reports:
+
+\begin{itemize}[leftmargin=*]
+  \item total tokens and packets;
+  \item final cycle and throughput;
+  \item average, p50, p95, and p99 token latency;
+  \item queue delay and maximum queue depth;
+  \item credit stall cycles and counter stall cycles;
+  \item per-destination token and packet counts.
+\end{itemize}
+
+For the Mixtral BS64/OUT16 replay used in the paper:
+
+\begin{center}
+\begin{tabular}{lrrr}
+\toprule
+Configuration & Avg latency & Packets & Final cycle \\
+\midrule
+Synchronous baseline & 6,903,347 & 5,848 & 13,093,024 \\
+Full SmartNIC & 5,724,828 & 1,468 & 12,870,420 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+This corresponds to:
+
+\begin{itemize}[leftmargin=*]
+  \item 17.1\% average latency reduction;
+  \item 74.9\% packet reduction;
+  \item 1.7\% final-cycle reduction;
+  \item 82,500 modeled counter-stall cycles in the full SmartNIC policy.
+\end{itemize}
+
+The interpretation is that SmartNIC-side batching strongly reduces packet count
+and fixed dispatch overhead, while expert-aware admission can improve aggregate
+latency at the cost of intentionally delaying some hot-expert tokens.
+
+\section{FPGA/HLS Prototype Validation}
+
+The FPGA/HLS V0 prototype implements the same trace-driven dispatch primitive.
+The current archived validation is a hardware-emulation smoke run:
+
+\begin{lstlisting}
+SMoE-Prototype/results/fpga_hw_emu_smoke_run001/
+  tokens.csv
+  packets.csv
+  summary.txt
+  metrics.json
+\end{lstlisting}
+
+For the archived smoke trace:
+
+\begin{itemize}[leftmargin=*]
+  \item total tokens = 10;
+  \item total packets = 4;
+  \item final cycle = 346;
+  \item hardware-emulation token records match simulator output exactly.
+\end{itemize}
+
+The U280 runtime path has also been brought up for simulated dataflow, but the
+board-level timing logs were not archived in the current result set. Therefore,
+the paper treats U280 bring-up as implementability evidence and keeps the
+quantitative speedup claims tied to the reproducible trace-driven simulator.
+
+\section{What the Profiling Supports}
+
+The current profiling and replay pipeline supports the following claims:
+
+\begin{itemize}[leftmargin=*]
+  \item vLLM Mixtral decode exhibits rank-level MoE expert imbalance.
+  \item Expert imbalance propagates into combine/finalize phases.
+  \item Token-to-expert routing can be captured through returned routed-expert
+  arrays.
+  \item MoE traffic can be converted into replayable SmartNIC dispatch traces.
+  \item SmartNIC-side batching can reduce packet count significantly in the
+  replay model.
+  \item The full SmartNIC policy reduces average token latency in the
+  trace-driven simulator.
+  \item The FPGA/HLS V0 prototype can reproduce the simulator dataflow under
+  hardware emulation.
+\end{itemize}
+
+\section{What Is Still Missing}
+
+The current pipeline does not yet capture:
+
+\begin{itemize}[leftmargin=*]
+  \item true GPU-to-SmartNIC handoff start and end timestamps;
+  \item true packet send and receive timestamps;
+  \item receiver queue depth over time;
+  \item receiver-side expert service start and completion timestamps;
+  \item credit consume and credit return events from real hardware;
+  \item cross-batch dependency edges for implemented batch overlap;
+  \item archived U280 board-level runtime and throughput logs.
+\end{itemize}
+
+These missing annotations are required for an end-to-end hardware performance
+paper. The current data is sufficient for a profiling, simulator, and early
+FPGA-prototype paper.
+
+\section{End-to-End Summary}
+
+The overall flow is:
+
+\begin{lstlisting}
+1. Run Mixtral decode under vLLM with MoE NVTX annotations.
+2. Capture CUDA/NVTX timing with Nsight Systems.
+3. Export the Nsight report to SQLite.
+4. Run the routed-expert driver to persist token-to-expert assignments.
+5. Combine per-rank routed outputs into rank/destination/expert flows.
+6. Analyze NVTX and CUDA kernels to compute MoE phase skew.
+7. Convert timing and routing artifacts into a SmartNIC replay trace.
+8. Run synchronous baseline and SmartNIC policy simulations.
+9. Compare latency, packet count, queue depth, and stall counters.
+10. Validate the optimized simulated dataflow against the FPGA/HLS prototype.
+\end{lstlisting}
+
+The central value of the profiling flow is that it converts MoE inference from
+a black-box GPU execution into a replayable and optimizable dataflow for
+SmartNIC dispatch design.
+
+\end{document}
